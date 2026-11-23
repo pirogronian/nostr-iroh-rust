@@ -7,14 +7,17 @@ use std::fs::{File};
 use std::io::{Read, Write};
 use std::clone::Clone;
 use thiserror::Error;
-use iroh::{SecretKey, PublicKey, EndpointId};
-use iroh::endpoint::{Endpoint, BindError};
+use iroh::{SecretKey, PublicKey, EndpointId, KeyParsingError};
+use iroh::endpoint::{Endpoint, BindError, presets, presets::Preset};
 use std::env;
 use std::sync::Arc;
+use std::boxed::Box;
 use directories::ProjectDirs;
 use tokio_rustls::{client::TlsConnector, rustls::crypto::CryptoProvider};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use webpki_roots::TLS_SERVER_ROOTS;
+use http::uri::InvalidUri;
+use serde::{Serialize, Deserialize};
 
 use crate::{ALPNs};
 
@@ -91,6 +94,67 @@ pub async fn create_endpoint(sec: SecretKey) -> Result<Endpoint, BindError> {
     return iroh::endpoint::Endpoint::builder(iroh::endpoint::presets::N0)
         .alpns(ALPNs.to_vec())
         .secret_key(sec).bind().await;
+}
+
+#[derive(Error, Debug)]
+pub enum CreationError {
+    #[error("Bad preset: {0}")]
+    BadPreset(String),
+    #[error("IO error: {0}")]
+    IoError(#[from] std::io::Error),
+    #[error("Key parsing error: {0}")]
+    KeyParsingError(#[from] KeyParsingError),
+    #[error("Bind error: {0}")]
+    BindError(#[from] BindError),
+    #[error("Loading secret key error: {0}")]
+    LoadSecretKeyError(#[from] LoadSecretKeyError),
+    #[error("Invalid URI: {0}")]
+    InvalidUri(#[from] InvalidUri)
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct EndpointConfig {
+    pub preset: String,
+    pub secret_key_file: Option<String>
+}
+
+impl Default for EndpointConfig {
+    fn default() -> Self {
+        Self {
+            preset: "N0".to_string(),
+            secret_key_file: Some("secret.prv".to_string())
+        }
+    }
+}
+
+impl EndpointConfig {
+    pub fn dump(&self) {
+        println!("preset: {:?}", self.preset);
+        println!("secret_key_file: {:?}", self.secret_key_file);
+    }
+}
+
+pub async fn create_endpoint_from_config(config: &EndpointConfig, dirs: &Directories) -> Result<Endpoint, CreationError> {
+    let epb = match config.preset.as_str() {
+        "Empty" => Endpoint::builder(presets::Empty),
+        "Minimal" => Endpoint::builder(presets::Minimal),
+        "N0" => Endpoint::builder(presets::N0),
+        "N0DisableRelay" => Endpoint::builder(presets::N0DisableRelay),
+        _ => return Err(CreationError::BadPreset(config.preset.clone()))
+    };
+
+    let sec: SecretKey = if let Some(s) = &config.secret_key_file {
+        let mut path = PathBuf::from(&s);
+        if !starts_with_existing_dir(&path) {
+            if !dirs.user_config.is_empty() {
+                path = dirs.user_config.clone().join(path);
+            }
+        }
+        load_or_create_sec(&path, true)?
+    } else { SecretKey::generate() };
+
+    Ok(epb.alpns(ALPNs.to_vec())
+        .secret_key(sec).bind().await?)
 }
 
 #[derive(Debug, PartialEq)]

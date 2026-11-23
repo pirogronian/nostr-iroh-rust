@@ -2,7 +2,7 @@
 use std::sync::atomic::AtomicUsize;
 
 use http::{Uri, uri::InvalidUri};
-use iroh::{KeyParsingError, SecretKey, endpoint::BindError};
+use iroh::{SecretKey, endpoint::BindError};
 use log::*;
 use serde::{Serialize, Deserialize};
 use clap::Parser;
@@ -13,16 +13,14 @@ use core::str::FromStr;
 use core::convert::From;
 use std::path::{PathBuf};
 
-use crate::{BridgeSettings, relay_proxy::core::RelayProxy,
-    utils::{self, LoadSecretKeyError, starts_with_existing_dir, Directories,
-    create_tls_connector}};
+use crate::{BridgeSettings, relay_proxy::core::RelayProxy, utils::*};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
     pub max_connections: usize,
     pub max_streams: usize,
     pub relay_addr: String,
-    pub secret_key_file: Option<String>,
+    pub endpoint: EndpointConfig,
     pub print_iroh_messages: bool,
     pub print_websocket_messages: bool
 }
@@ -32,7 +30,7 @@ impl Config {
         println!("max_connections: {}", self.max_connections);
         println!("max_streams: {}", self.max_streams);
         println!("relay_addr: {}", self.relay_addr);
-        println!("secret_key_file: {:?}", self.secret_key_file);
+        self.endpoint.dump();
         println!("print_iroh_messages: {:?}", self.print_iroh_messages);
         println!("print_websocket_messages: {:?}", self.print_websocket_messages);
     }
@@ -44,7 +42,7 @@ impl Default for Config {
             max_connections: 1000,
             max_streams: 10,
             relay_addr: "ws://127.0.0.1:8080".into(),
-            secret_key_file: Some("secret.prv".to_string()),
+            endpoint: EndpointConfig::default(),
             print_iroh_messages: false,
             print_websocket_messages: false
         }
@@ -66,9 +64,9 @@ pub struct CliArgs {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_addr: Option<String>,
 
-    #[arg(short, long)]
+    /*#[arg(short, long)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub secret_key_file: Option<String>,
+    pub secret_key_file: Option<String>,*/
 
     #[arg(long)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,22 +81,8 @@ pub struct CliArgs {
     pub config: Option<String>
 }
 
-#[derive(Error, Debug)]
-pub enum CreateError {
-    #[error("IO error: {0}")]
-    IoError(#[from] std::io::Error),
-    #[error("Key parsing error: {0}")]
-    KeyParsingError(#[from] KeyParsingError),
-    #[error("Bind error: {0}")]
-    BindError(#[from] BindError),
-    #[error("Loading secret key error: {0}")]
-    LoadSecretKeyError(#[from] LoadSecretKeyError),
-    #[error("Invalid URI: {0}")]
-    InvalidUri(#[from] InvalidUri)
-}
-
 impl RelayProxy {
-    pub async fn from_config(config: &Config, dirs: &Directories) -> Result<Self, CreateError> {
+    pub async fn from_config(config: &Config, dirs: &Directories) -> Result<Self, CreationError> {
         let uri = Uri::from_str(&config.relay_addr)?;
 
         let connector = match uri.scheme_str() {
@@ -117,17 +101,7 @@ impl RelayProxy {
             print_websocket_messages: config.print_websocket_messages.into()
         });
 
-        let sec: SecretKey = if let Some(s) = &config.secret_key_file {
-            let mut path = PathBuf::from(&s);
-            if !starts_with_existing_dir(&path) {
-                if !dirs.user_config.is_empty() {
-                    path = dirs.user_config.clone().join(path);
-                }
-            }
-            utils::load_or_create_sec(&path, true)?
-        } else { SecretKey::generate() };
-
-        let ep = utils::create_endpoint(sec).await?;
+        let ep = create_endpoint_from_config(&config.endpoint, dirs).await?;
 
         Ok(RelayProxy::new(ep, uri, Some(connector), bridge_settings, config.max_connections))
     }
