@@ -2,7 +2,7 @@
 use ahash::{HashSet, HashSetExt};
 use env_logger;
 use log::{debug, info, warn, error};
-use rustls::{client::{VerifierBuilderError, WebPkiServerVerifier}, pki_types::{TrustAnchor, pem::PemObject}};
+use rustls::{client::{VerifierBuilderError, WebPkiServerVerifier}, pki_types::{TrustAnchor, pem::PemObject}, server::WebPkiClientVerifier};
 use webpki::anchor_from_trusted_cert;
 use core::fmt;
 use std::{fs, path::{Component, Path, PathBuf}, str::FromStr};
@@ -10,14 +10,16 @@ use std::fs::{File};
 use std::io::{Read, Write};
 use std::clone::Clone;
 use thiserror::Error;
-use iroh::{SecretKey, PublicKey, EndpointId, KeyParsingError};
+use iroh::{EndpointId, KeyParsingError, PublicKey, SecretKey};
 use iroh::endpoint::{Endpoint, BindError, presets, presets::Preset};
 use std::env;
 use std::sync::Arc;
 use std::boxed::Box;
 use directories::ProjectDirs;
-use tokio_rustls::{client::TlsConnector, rustls::crypto::CryptoProvider};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::{CertificateDer, CertificateRevocationListDer, pem}};
+use tokio_rustls::{client::TlsConnector, rustls::crypto::CryptoProvider, server::TlsAcceptor};
+use tokio_rustls::rustls::
+    {ClientConfig, ServerConfig, RootCertStore,
+        pki_types::{CertificateDer, CertificateRevocationListDer, pem, PrivateKeyDer}};
 use webpki_roots::TLS_SERVER_ROOTS;
 use http::uri::InvalidUri;
 use serde::{Serialize, Deserialize};
@@ -576,4 +578,66 @@ pub fn create_tls_connector_from_config(config: &TlsConfig, err_fatal: bool)
     -> Result<TlsConnector, TlsConnectorCreationError> {
     let certs = create_certs_from_config(config, err_fatal)?;
     create_tls_connector_with_certs(&certs, config.mozilla_roots)
+}
+
+pub fn create_tls_acceptor(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key_der: PrivateKeyDer<'static>)
+    -> Result<TlsAcceptor, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = WebPkiClientVerifier::no_client_auth();
+
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(cert_chain, key_der)?;
+
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TlsAcceptorConfig {
+    der_files: Vec<PathBuf>,
+    pem_files: Vec<PathBuf>,
+    secret_key: PathBuf
+}
+
+#[derive(Error, Debug)]
+pub enum TlsAcceptorCreationError {
+    #[error("Error while parsing PEM file: {0}")]
+    PemError(#[from] pem::Error),
+    #[error("IO error: {0}")]
+    IoError(#[from] std::io::Error),
+    #[error("Rustls error: {0}")]
+    RustlsError(#[from] rustls::Error)
+}
+
+pub fn create_tls_acceptor_from_config(config: &TlsAcceptorConfig)
+    -> Result<TlsAcceptor, TlsAcceptorCreationError> {
+    let mut chain = Vec::new();
+    for it in &config.der_files {
+        let bytes = fs::read(&it)?;
+        let cert = CertificateDer::from(bytes);
+        chain.push(cert);
+    }
+    for it in &config.pem_files {
+        let mut it2 = PemObject::pem_file_iter(it)?;
+        loop {
+            match it2.next() {
+                Some(cert_res) => {
+                    match cert_res {
+                        Ok(cert) => { chain.push(cert) }
+                        Err(e) => {
+                            error!("Error while parsing PEM file with certs chain for TlsAcceptor: {}", e);
+                        }
+                    }
+                },
+                None => { break }
+            }
+        }
+    }
+
+    let pk = PrivateKeyDer::from_pem_file(&config.secret_key)?;
+
+    create_tls_acceptor(chain, pk).map_err(TlsAcceptorCreationError::from)
 }
