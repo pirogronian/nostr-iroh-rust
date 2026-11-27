@@ -1,8 +1,11 @@
 
+use ahash::{HashSet, HashSetExt};
 use env_logger;
 use log::{debug, info, warn, error};
+use rustls::{client::{VerifierBuilderError, WebPkiServerVerifier}, pki_types::{TrustAnchor, pem::PemObject}};
+use webpki::anchor_from_trusted_cert;
 use core::fmt;
-use std::{path::{Path, PathBuf, Component}, str::FromStr};
+use std::{fs, path::{Component, Path, PathBuf}, str::FromStr};
 use std::fs::{File};
 use std::io::{Read, Write};
 use std::clone::Clone;
@@ -14,7 +17,7 @@ use std::sync::Arc;
 use std::boxed::Box;
 use directories::ProjectDirs;
 use tokio_rustls::{client::TlsConnector, rustls::crypto::CryptoProvider};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::{CertificateDer, CertificateRevocationListDer, pem}};
 use webpki_roots::TLS_SERVER_ROOTS;
 use http::uri::InvalidUri;
 use serde::{Serialize, Deserialize};
@@ -109,7 +112,9 @@ pub enum CreationError {
     #[error("Loading secret key error: {0}")]
     LoadSecretKeyError(#[from] LoadSecretKeyError),
     #[error("Invalid URI: {0}")]
-    InvalidUri(#[from] InvalidUri)
+    InvalidUri(#[from] InvalidUri),
+    #[error("Error while creating TLS connector: {0}")]
+    TlsConnectorCreationError(#[from] TlsConnectorCreationError)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -309,6 +314,128 @@ pub fn publish(ep_id: &PublicKey, dirs: &Directories, name: &str) -> Result<(), 
     Ok(())
 }
 
+pub struct Certificates {
+    pub break_on_error: bool,
+    pub certs: Vec<CertificateDer<'static>>,
+    pub forbidden_der: Vec<CertificateDer<'static>>,
+    pub forbidden_anchor: HashSet<TrustAnchor<'static>>,
+    pub crls: Vec<CertificateRevocationListDer<'static>>
+}
+
+#[derive(Error, Debug)]
+pub enum CertLoadingError {
+    #[error("IO error while loading certs: {0}")]
+    IoError(#[from] std::io::Error),
+    #[error("PEM loading error: {0}")]
+    PemError(#[from] pem::Error),
+    #[error("Error while converting cert to TrustAnchor: {0}")]
+    WebpkiError(#[from] webpki::Error)
+}
+
+impl Certificates {
+    pub fn new() -> Self {
+        Self {
+            break_on_error: true,
+            certs: Vec::new(),
+            forbidden_der: Vec::new(),
+            forbidden_anchor: HashSet::new(),
+            crls: Vec::new()
+        }
+    }
+
+    pub fn load_der(&mut self, path: &Path, forbidden: bool) -> Result<(), CertLoadingError> {
+        let bytes = fs::read(path)?;
+        let cer = CertificateDer::from(bytes);
+        if forbidden {
+            self.forbidden_der.push(cer);
+            if let Some(cer) = self.forbidden_der.last() {
+                match anchor_from_trusted_cert(cer) {
+                    Ok(a) => {
+                        self.forbidden_anchor.insert(a.to_owned());
+                    }
+                    Err(e) => {
+                        error!("Error while creating Trustanchor from DER file {:?}: {}", path, e);
+                        if self.break_on_error { return Err(e.into()) }
+                    }
+                }
+            }
+        }
+        else { self.certs.push(cer); }
+        Ok(())
+    }
+
+    pub fn load_pem(&mut self, path: &Path, forbidden: bool) -> Result<(), CertLoadingError> {
+        let mut iter = CertificateDer::pem_file_iter(path)?;
+        loop {
+            match iter.next() {
+                Some(cert_res) => {
+                    match cert_res {
+                        Err(e) => {
+                            error!("Error while parsing certificate from PEM file {:?}: {}", path, e);
+                            if self.break_on_error { return Err(e.into()) }
+                        }
+                        Ok(cert) => {
+                            if forbidden {
+                                self.forbidden_der.push(cert.clone());
+                                match anchor_from_trusted_cert(&cert) {
+                                    Ok(a) => {
+                                        self.forbidden_anchor.insert(a.to_owned());
+                                    }
+                                    Err(e) => {
+                                        error!("Error while creating Trustanchor from PEM file {:?}: {}", path, e);
+                                        if self.break_on_error { return Err(e.into()) }
+                                    }
+                                }
+                            }
+                            else { self.certs.push(cert) }
+                        }
+                    }
+                }
+                None => { break; }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_der_crl(&mut self, path: &Path) -> Result<(), CertLoadingError> {
+        let bytes = fs::read(path)?;
+        let crl = CertificateRevocationListDer::from(bytes);
+        self.crls.push(crl);
+        Ok(())
+    }
+
+    pub fn load_pem_crl(&mut self, path: &Path) -> Result<(), CertLoadingError> {
+        let crl = CertificateRevocationListDer::from_pem_file(path)?;
+        self.crls.push(crl);
+        Ok(())
+    }
+
+    pub fn apply_roots(&self, roots: &mut RootCertStore) -> Result<(), rustls::Error> {
+        for i in &self.certs {
+            if !(self.forbidden_der.contains(&i)) {
+                if let Err(e) = roots.add(i.clone()) {
+                    error!("Error while adding certificate: {}", e);
+                    if self.break_on_error { return Err(e) }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_mozilla(&self, roots: &mut RootCertStore) -> (usize, usize) {
+        let mut total: usize = 0;
+        let mut allowed: usize = 0;
+        for iter in TLS_SERVER_ROOTS.iter() {
+            total += 1;
+            if !self.forbidden_anchor.contains(&iter) {
+                allowed += 1;
+                roots.extend(std::iter::once(iter.clone()));
+            }
+        }
+        return (total, allowed)
+    }
+}
+
 pub fn create_tls_connector() -> tokio_rustls::client::TlsConnector {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -320,4 +447,133 @@ pub fn create_tls_connector() -> tokio_rustls::client::TlsConnector {
         .with_no_client_auth();
 
     TlsConnector::from(Arc::new(config))
+}
+
+#[derive(Error, Debug)]
+pub enum TlsConnectorCreationError {
+    #[error("Tls verifier build error: {0}")]
+    VerifierError(#[from] VerifierBuilderError),
+    #[error("Rustls error: {0}")]
+    RustlsError(#[from] rustls::Error),
+    #[error("Error while loading cert: {0}")]
+    CertLoadingError(#[from] CertLoadingError)
+}
+
+pub fn create_tls_connector_with_certs(certs: &Certificates, mozilla: bool)
+    -> Result<tokio_rustls::client::TlsConnector, TlsConnectorCreationError> {
+    let mut root_store = RootCertStore::empty();
+    certs.apply_roots(&mut root_store)?;
+    if mozilla { certs.apply_mozilla(&mut root_store); }
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), provider.clone())
+        .with_crls(certs.crls.clone()).build()?;
+
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_webpki_verifier(verifier)
+        .with_no_client_auth();
+
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TlsConfigCertFiles {
+    der_files: Vec<PathBuf>,
+    pem_files: Vec<PathBuf>
+}
+
+impl TlsConfigCertFiles {
+    pub fn dump(&self) {
+        println!("der_files: {:?}", self.der_files);
+        println!("pem_files: {:?}", self.pem_files);
+    }
+}
+
+impl Default for TlsConfigCertFiles {
+    fn default() -> Self {
+        return Self {
+            der_files: Vec::new(),
+            pem_files: Vec::new()
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct TlsConfig {
+    mozilla_roots: bool,
+    allowed: TlsConfigCertFiles,
+    forbidden: TlsConfigCertFiles,
+    crls: TlsConfigCertFiles
+}
+
+impl TlsConfig {
+    pub fn dump(&self) {
+        println!("mozilla_roots: {:?}", self.mozilla_roots);
+        println!("allowed:");
+        self.allowed.dump();
+        println!("forbidden:");
+        self.forbidden.dump();
+        println!("crls:");
+        self.crls.dump();
+    }
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        return Self {
+            mozilla_roots: true,
+            allowed: TlsConfigCertFiles::default(),
+            forbidden: TlsConfigCertFiles::default(),
+            crls: TlsConfigCertFiles::default()
+        }
+    }
+}
+
+pub fn create_certs_from_config(config: &TlsConfig, err_fatal: bool) -> Result<Certificates, CertLoadingError> {
+    let mut certs = Certificates::new();
+    certs.break_on_error = err_fatal;
+    for it in &config.allowed.der_files {
+        if let Err(e) = certs.load_der(&it, false) {
+            error!("Error while loading allowed cert from DER file {:?}: {}", &it, e);
+            if err_fatal { return Err(e.into()) }
+        }
+    }
+    for it in &config.allowed.pem_files {
+        if let Err(e) = certs.load_pem(&it, false) {
+            error!("Error while loading allowed certs from PEM file {:?}: {}", &it, e);
+            if err_fatal { return Err(e.into()) }
+        }
+    }
+    for it in &config.forbidden.der_files {
+        if let Err(e) = certs.load_der(&it, true) {
+            error!("Error while loading forbidden cert from DER file {:?}: {}", &it, e);
+            if err_fatal { return Err(e.into()) }
+        }
+    }
+    for it in &config.forbidden.pem_files {
+        if let Err(e) = certs.load_pem(&it, true) {
+            error!("Error while loading forbidden certs from PEM file {:?}: {}", &it, e);
+            if err_fatal { return Err(e.into()) }
+        }
+    }
+    for it in &config.crls.der_files {
+        if let Err(e) = certs.load_der_crl(&it) {
+            error!("Error while loading CRL from DER file {:?}: {}", &it, e);
+            if err_fatal { return Err(e.into()) }
+        }
+    }
+    for it in &config.crls.pem_files {
+        if let Err(e) = certs.load_pem_crl(&it) {
+            error!("Error while loading CRLs from PEM file {:?}: {}", &it, e);
+            if err_fatal { return Err(e.into()) }
+        }
+    }
+    Ok(certs)
+}
+
+pub fn create_tls_connector_from_config(config: &TlsConfig, err_fatal: bool)
+    -> Result<TlsConnector, TlsConnectorCreationError> {
+    let certs = create_certs_from_config(config, err_fatal)?;
+    create_tls_connector_with_certs(&certs, config.mozilla_roots)
 }

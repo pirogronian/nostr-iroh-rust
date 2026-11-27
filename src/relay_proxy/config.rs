@@ -21,6 +21,7 @@ pub struct Config {
     pub max_streams: usize,
     pub relay_addr: String,
     pub endpoint: EndpointConfig,
+    pub tls: TlsConfig,
     pub print_iroh_messages: bool,
     pub print_websocket_messages: bool
 }
@@ -31,6 +32,7 @@ impl Config {
         println!("max_streams: {}", self.max_streams);
         println!("relay_addr: {}", self.relay_addr);
         self.endpoint.dump();
+        self.tls.dump();
         println!("print_iroh_messages: {:?}", self.print_iroh_messages);
         println!("print_websocket_messages: {:?}", self.print_websocket_messages);
     }
@@ -43,6 +45,7 @@ impl Default for Config {
             max_streams: 10,
             relay_addr: "ws://127.0.0.1:8080".into(),
             endpoint: EndpointConfig::default(),
+            tls: TlsConfig::default(),
             print_iroh_messages: false,
             print_websocket_messages: false
         }
@@ -82,13 +85,13 @@ pub struct CliArgs {
 }
 
 impl RelayProxy {
-    pub async fn from_config(config: &Config, dirs: &Directories) -> Result<Self, CreationError> {
+    pub async fn from_config(config: &Config, dirs: &Directories, err_fatal: bool) -> Result<Self, CreationError> {
         let uri = Uri::from_str(&config.relay_addr)?;
 
         let connector = match uri.scheme_str() {
             Some(scheme) => {
                 if scheme == "wss" {
-                    Connector::Rustls(create_tls_connector())
+                    Connector::Rustls(create_tls_connector_from_config(&config.tls, err_fatal)?)
                 }
                 else { Connector::Plain }
             }

@@ -42,7 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     debug!("Configuration completed.");
     config.dump();
 
-    let proxy = RelayProxy::from_config(&config, &app_dirs).await?;
+    let proxy = RelayProxy::from_config(&config, &app_dirs, true).await?;
     debug!("Relay proxy created.");
     publish(&proxy.endpoint.id(), &app_dirs, "relay-proxy.pub");
 
