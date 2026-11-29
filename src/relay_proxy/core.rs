@@ -1,5 +1,5 @@
 
-use log::{debug, info, warn, error};
+use log::*;
 use iroh::{endpoint::{Endpoint}};
 use http::Uri;
 use ahash;
@@ -8,10 +8,9 @@ use tokio_util::sync::CancellationToken;
 use std::sync::Arc;
 use dashmap::DashMap;
 use sonic_rs::pointer;
-use tokio_websockets::{ClientBuilder, Error, Connector};
-use tokio_rustls::{self, client};
+use tokio_websockets::{ClientBuilder, Connector};
 
-use crate::{ALPNs, ConnectionBridge, IrohPacket, BridgeSettings,
+use crate::{ConnectionBridge, IrohPacket, BridgeSettings,
     WebSocketPacketAnalyzer, WebSocketPacketsDatabase, WebSocketWrapper};
 
 impl WebSocketPacketsDatabase {

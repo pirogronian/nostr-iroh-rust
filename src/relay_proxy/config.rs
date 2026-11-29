@@ -1,17 +1,13 @@
 
 use std::sync::atomic::AtomicUsize;
 
-use http::{Uri, uri::InvalidUri};
-use iroh::{SecretKey, endpoint::BindError};
-use log::*;
+use http::Uri;
 use serde::{Serialize, Deserialize};
 use clap::Parser;
-use thiserror::Error;
 use tokio_websockets::Connector;
 use std::sync::Arc;
 use core::str::FromStr;
 use core::convert::From;
-use std::path::{PathBuf};
 
 use crate::{BridgeSettings, relay_proxy::core::RelayProxy, utils::*};
 

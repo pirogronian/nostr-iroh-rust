@@ -1,16 +1,14 @@
 
 use std::sync::atomic::AtomicUsize;
 
-use iroh::{EndpointAddr, KeyParsingError, PublicKey, SecretKey, endpoint::BindError};
+use iroh::{EndpointAddr, PublicKey};
 use log::*;
 use serde::{Serialize, Deserialize};
 use clap::Parser;
 use tokio::net::TcpListener;
-use thiserror::Error;
 use std::sync::Arc;
 use core::str::FromStr;
 use core::convert::From;
-use std::path::{PathBuf};
 
 use crate::{BridgeSettings, client_proxy::core::ClientProxy, utils::*};
 

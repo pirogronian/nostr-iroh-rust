@@ -4,21 +4,19 @@ use ahash;
 use std::sync::atomic::*;
 
 use dashmap::DashMap;
-use iroh::tls;
-use log::{error, warn, info, debug};
+use log::*;
 
 use sonic_rs::pointer;
 use tokio_util::sync::CancellationToken;
 use core::net::SocketAddr;
 use tokio;
-use tokio::net::{TcpListener, TcpStream};
-use ahash::RandomState;
+use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-use iroh::{EndpointAddr, SecretKey, endpoint::{BindError, Endpoint, presets}};
-use tokio_websockets::{MaybeTlsStream, ServerBuilder};
+use iroh::{EndpointAddr, endpoint::Endpoint};
+use tokio_websockets::ServerBuilder;
 
-use crate::{ALPN, ALPNs, ConnectionBridge, IrohPacket, BridgeSettings, WebSocketWrapper,
+use crate::{ALPN, ConnectionBridge, IrohPacket, BridgeSettings, WebSocketWrapper,
     WebSocketPacketAnalyzer, WebSocketPacketsDatabase, variant_stream::VariantStream};
 
 impl WebSocketPacketsDatabase {

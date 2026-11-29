@@ -1,13 +1,13 @@
 
 use env_logger;
-use log::{debug, info, warn, error};
+use log::*;
 use figment::{Figment, providers::{Serialized, Toml, Format}};
 use tokio;
 use clap::Parser;
-use std::{path::{Path, PathBuf}, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use nostr_iroh::relay_proxy::{core::RelayProxy, config::{Config, CliArgs}};
-use nostr_iroh::utils::{create_dir_all, Directories, publish};
+use nostr_iroh::utils::{Directories, publish};
 
 const QUALIFIER: &str = "pub";
 const ORGANIZATION: &str = "NostrIroh";
@@ -24,7 +24,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = CliArgs::parse();
 
     let app_dirs = Directories::new(QUALIFIER, ORGANIZATION, APPLICATION);
-    app_dirs.create_all();
+    let _ = app_dirs.create_all();
 
     let mut figm = Figment::new();
     figm = figm.merge(Serialized::defaults(Config::default()));
@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let proxy = RelayProxy::from_config(&config, &app_dirs, true).await?;
     debug!("Relay proxy created.");
-    publish(&proxy.endpoint.id(), &app_dirs, "relay-proxy.pub");
+    let _ = publish(&proxy.endpoint.id(), &app_dirs, "relay-proxy.pub");
 
     let shared_proxy = Arc::new(proxy);
 
