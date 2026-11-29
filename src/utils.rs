@@ -116,7 +116,9 @@ pub enum CreationError {
     #[error("Invalid URI: {0}")]
     InvalidUri(#[from] InvalidUri),
     #[error("Error while creating TLS connector: {0}")]
-    TlsConnectorCreationError(#[from] TlsConnectorCreationError)
+    TlsConnectorCreationError(#[from] TlsConnectorCreationError),
+    #[error("TlsAcceptor creation error: {0}")]
+    TlsAcceptorCreationError(#[from] TlsAcceptorCreationError)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -314,6 +316,93 @@ pub fn publish(ep_id: &PublicKey, dirs: &Directories, name: &str) -> Result<(), 
     let mut file = File::create(&path)?;
     file.write_all(pub_to_string(ep_id).as_bytes())?;
     Ok(())
+}
+
+pub fn load_cert_from_der(path: &Path) -> Result<CertificateDer<'static>, std::io::Error> {
+    let bytes = fs::read(path)?;
+    Ok(CertificateDer::from(bytes))
+}
+
+pub fn load_cert_from_pem(path: &Path) -> Result<CertificateDer<'static>, pem::Error> {
+    return CertificateDer::from_pem_file(path)
+}
+
+pub fn load_certs_from_pem(path: &Path, br_on_err: bool) -> Result<Vec<CertificateDer<'static>>, pem::Error> {
+    let mut res = Vec::new();
+    let mut it = CertificateDer::pem_file_iter(path)?;
+    loop {
+        match it.next() {
+            Some(cert_res) => {
+                match cert_res {
+                    Ok(cert) => { res.push(cert); },
+                    Err(e) => {
+                        error!("PEM error while loading cert: {}", e);
+                        if br_on_err { return Err(e) }
+                    }
+                }
+            },
+            None => { break }
+        }
+    }
+
+    Ok(res)
+}
+
+pub fn load_cert(path: &Path) -> Result<CertificateDer<'static>, CertLoadingError> {
+    match load_cert_from_pem(path) {
+        Ok(cert) => Ok(cert),
+        Err(e1) => match &e1 {
+            pem::Error::Io(e2) => Err(e1.into()),
+            _ => {
+                load_cert_from_der(path).map_err(CertLoadingError::from)
+            }
+        }
+    }
+}
+
+pub fn load_certs(path: &Path, br_on_err: bool) -> Result<Vec<CertificateDer<'static>>, CertLoadingError> {
+    match load_certs_from_pem(path, br_on_err) {
+        Ok(certs) => Ok(certs),
+        Err(e1) => match &e1 {
+            pem::Error::Io(e2) => Err(e1.into()),
+            _ => {
+                match load_cert_from_der(path) {
+                    Ok(cert) => Ok(Vec::from([cert])),
+                    Err(e) => Err(e.into())
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum PrivateKeyError {
+    #[error("IO error: {0}")]
+    IoError(#[from] std::io::Error),
+    #[error("Convert from DER error: {0}")]
+    ConvertDerError(&'static str),
+    #[error("Convert from PEM error: {0}")]
+    PemError(#[from] pem::Error)
+}
+
+pub fn load_key_der(path: &Path) -> Result<PrivateKeyDer<'static>, PrivateKeyError> {
+    let bytes = fs::read(path)?;
+    let key = PrivateKeyDer::try_from(bytes.as_slice()).map_err(PrivateKeyError::ConvertDerError)?;
+    Ok(key.clone_key())
+}
+
+pub fn load_key_pem(path: &Path) -> Result<PrivateKeyDer<'static>, PrivateKeyError> {
+    PrivateKeyDer::from_pem_file(path).map_err(PrivateKeyError::PemError)
+}
+
+pub fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, PrivateKeyError> {
+    match load_key_pem(path) {
+        Ok(key) => Ok(key),
+        Err(e1) => match &e1 {
+            PrivateKeyError::PemError(Io) => Err(e1.into()),
+            _ => { load_key_der(path) }
+        }
+    }
 }
 
 pub struct Certificates {
@@ -597,9 +686,27 @@ pub fn create_tls_acceptor(
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct TlsAcceptorConfig {
-    der_files: Vec<PathBuf>,
-    pem_files: Vec<PathBuf>,
-    secret_key: PathBuf
+    pub enabled: bool,
+    pub chain_files: Vec<PathBuf>,
+    pub secret_key_file: PathBuf
+}
+
+impl Default for TlsAcceptorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            chain_files: Vec::new(),
+            secret_key_file: PathBuf::new()
+        }
+    }
+}
+
+impl TlsAcceptorConfig {
+    pub fn dump(&self) {
+        println!("enabled: {}", self.enabled);
+        println!("chain_files: {:?}", self.chain_files);
+        println!("secret_key_file: {}", self.secret_key_file.display());
+    }
 }
 
 #[derive(Error, Debug)]
@@ -609,35 +716,28 @@ pub enum TlsAcceptorCreationError {
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
     #[error("Rustls error: {0}")]
-    RustlsError(#[from] rustls::Error)
+    RustlsError(#[from] rustls::Error),
+    #[error("Cert loading error: {0}")]
+    CertLoadingError(#[from] CertLoadingError),
+    #[error("Error while loading private key: {0}")]
+    PrivateKeyError(#[from] PrivateKeyError)
 }
 
-pub fn create_tls_acceptor_from_config(config: &TlsAcceptorConfig)
+pub fn create_tls_acceptor_from_config(config: &TlsAcceptorConfig, br_on_err: bool)
     -> Result<TlsAcceptor, TlsAcceptorCreationError> {
     let mut chain = Vec::new();
-    for it in &config.der_files {
-        let bytes = fs::read(&it)?;
-        let cert = CertificateDer::from(bytes);
-        chain.push(cert);
-    }
-    for it in &config.pem_files {
-        let mut it2 = PemObject::pem_file_iter(it)?;
-        loop {
-            match it2.next() {
-                Some(cert_res) => {
-                    match cert_res {
-                        Ok(cert) => { chain.push(cert) }
-                        Err(e) => {
-                            error!("Error while parsing PEM file with certs chain for TlsAcceptor: {}", e);
-                        }
-                    }
-                },
-                None => { break }
+    
+    for it in &config.chain_files {
+        match load_certs(it, br_on_err) {
+            Ok(mut vec) => chain.append(&mut vec),
+            Err(e) => {
+                error!("Error while loading certs chain from {}: {}", it.display(), e);
+                if br_on_err { return Err(e.into()) }
             }
         }
     }
 
-    let pk = PrivateKeyDer::from_pem_file(&config.secret_key)?;
+    let pk = load_key(&config.secret_key_file)?;
 
     create_tls_acceptor(chain, pk).map_err(TlsAcceptorCreationError::from)
 }

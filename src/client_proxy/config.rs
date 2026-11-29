@@ -1,7 +1,7 @@
 
 use std::sync::atomic::AtomicUsize;
 
-use iroh::{EndpointAddr, SecretKey, PublicKey, endpoint::BindError};
+use iroh::{EndpointAddr, KeyParsingError, PublicKey, SecretKey, endpoint::BindError};
 use log::*;
 use serde::{Serialize, Deserialize};
 use clap::Parser;
@@ -21,6 +21,7 @@ pub struct Config {
     pub max_streams: usize,
     pub remote_id: String,
     pub endpoint: EndpointConfig,
+    pub tls: TlsAcceptorConfig,
     pub print_iroh_messages: bool,
     pub print_websocket_messages: bool
 }
@@ -32,6 +33,7 @@ impl Config {
         println!("max_streams: {}", self.max_streams);
         println!("remote_id: {}", self.remote_id);
         self.endpoint.dump();
+        self.tls.dump();
         println!("print_iroh_messages: {:?}", self.print_iroh_messages);
         println!("print_websocket_messages: {:?}", self.print_websocket_messages);
     }
@@ -45,6 +47,7 @@ impl Default for Config {
             max_streams: 10,
             remote_id: "".into(),
             endpoint: EndpointConfig::default(),
+            tls: TlsAcceptorConfig::default(),
             print_iroh_messages: false,
             print_websocket_messages: false
         }
@@ -105,6 +108,11 @@ impl ClientProxy {
 
         let addr = EndpointAddr::from(PublicKey::from_str(&config.remote_id)?);
 
-        Ok(ClientProxy::new(ep, listener, None, addr, bridge_settings, config.max_connections))
+        let acceptor = match config.tls.enabled {
+            true => Some(Arc::new(create_tls_acceptor_from_config(&config.tls, true)?)),
+            false => None
+        };
+
+        Ok(ClientProxy::new(ep, listener, acceptor, addr, bridge_settings, config.max_connections))
     }
 }
