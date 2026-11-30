@@ -1,7 +1,6 @@
 
-use iroh::{EndpointAddr, endpoint::{Connection, Endpoint, ReadError, RecvStream, SendStream, WriteError, presets}};
-use iroh_tickets::{Ticket, endpoint::EndpointTicket};
-use log::{error, warn, info, debug};
+use iroh::{EndpointAddr, endpoint::{Connection, Endpoint, RecvStream, presets}};
+use log::*;
 use tokio;
 
 use crate::{IrohRecvStream, IrohSendStream, IrohPacket, ALPN};
@@ -74,11 +73,11 @@ pub async fn test_client_iroh_packet_sender(addr: EndpointAddr) {
         return
     }
     let stream = ret_stream.unwrap();
-    let mut sstream = IrohSendStream::new(stream);
+    let sstream = IrohSendStream::new(stream);
     let packet = IrohPacket::new_sent(13, "id123", "Kubuś Puchatek");
     let ret_send = sstream.send_packet(&packet).await;
     if let Err(e) = ret_send { error!("Error while sending test packet to relay: {}", e); }
-    sstream.finish();
+    let _ = sstream.finish().await;
     conn.closed().await;
     ep.close().await;
     debug!("Test client closed.");

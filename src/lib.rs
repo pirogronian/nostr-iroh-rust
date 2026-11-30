@@ -1,6 +1,5 @@
 
 use std::vec::Vec;
-use std::io::Read;
 use std::sync::LazyLock;
 use bytes::{Bytes, BytesMut, BufMut};
 use thiserror::Error;
@@ -9,19 +8,16 @@ use std::array::TryFromSliceError;
 use std::str::Utf8Error;
 use std::string::FromUtf8Error;
 use std::num::TryFromIntError;
-use iroh::{EndpointAddr, endpoint::{Connection, ConnectionError, Endpoint, ReadError, RecvStream, SendStream, WriteError, presets}};
-use iroh_tickets::{Ticket, endpoint::EndpointTicket};
-use log::{error, warn, info, debug};
+use iroh::endpoint::{ClosedStream, Connection, ConnectionError, ReadError, RecvStream, SendStream, WriteError};
+use log::*;
 use tokio::{self, net::TcpStream, sync::mpsc};
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use sonic_rs::{JsonPointer, JsonValueTrait, PointerNode, parser::Reference::Borrowed};
+use sonic_rs::JsonPointer;
 use ahash::RandomState;
-use std::fmt::{Formatter};
 use std::sync::Arc;
 use tokio_websockets::{MaybeTlsStream, proto::{Message, WebSocketStream}};
-use futures_util::{Sink, SinkExt, StreamExt, Stream, stream::Next};
+use futures_util::{SinkExt, StreamExt};
 use std::sync::atomic::*;
 
 use crate::GetIrohPacketError::UnexpectedEOS;
@@ -34,7 +30,7 @@ pub mod utils;
 
 pub const ALPN: &[u8] = b"nostr-iroh-proxy/0";
 
-pub static ALPNs: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| { vec![(ALPN.to_vec())] });
+pub static ALPN_S: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| { vec![(ALPN.to_vec())] });
 
 pub trait BytesExt {
     fn into_utf8_string(self) -> Result<String, std::string::FromUtf8Error>;
@@ -138,14 +134,18 @@ impl IrohRecvStream {
         return IrohRecvStream { stream: stream, current_chunk: Bytes::new() }
     }
 
-    pub fn stop(&mut self, code: u32) {
-        self.stream.stop(code.into());
+    pub fn stop(&mut self, code: u32) -> Result<(), ClosedStream> {
+        let ret = self.stream.stop(code.into());
+        if let Err(e) = &ret {
+            error!("Error while stopping Iroh recv stream: {}", e);
+        }
+        ret
     }
 
     async fn read_packet<'a>(&mut self) -> Result<Option<IrohPacket<'a>>, GetIrohPacketError> {
         let mut packet: IrohPacket = IrohPacket::new_received(0, "", "");
-        let mut id_len;
-        let mut payl_len;
+        let id_len;
+        let payl_len;
         if self.current_chunk.len() == 0 {
             let op = self.stream.read_chunk(Self::MAX_CHUNK_SIZE).await?;
             if op == None { return Ok(None) }
@@ -155,7 +155,7 @@ impl IrohRecvStream {
             packet.flags = u32::from_be_bytes(self.current_chunk[..4].try_into()?);
             id_len = u32::from_be_bytes(self.current_chunk[4..8].try_into()?) as usize;
             payl_len = u32::from_be_bytes(self.current_chunk[8..12].try_into()?) as usize;
-            self.current_chunk.split_to(12);
+            let _ = self.current_chunk.split_to(12);
         } else {
             let mut buf: BytesMut = BytesMut::new();
             buf.extend_from_slice(&self.current_chunk);
@@ -233,7 +233,13 @@ impl IrohSendStream {
         return IrohSendStream { stream: tokio::sync::Mutex::new(stream) }
     }
 
-    pub async fn finish(&self) { self.stream.lock().await.finish(); }
+    pub async fn finish(&self) -> Result<(), ClosedStream> {
+        let ret = self.stream.lock().await.finish();
+        if let Err(e) = &ret {
+            error!("Error while finishing Iroh send stream: {}", e);
+        }
+        ret
+    }
 
     pub async fn send_packet(&self, packet: &IrohPacket<'_>) -> Result<(), SendIrohPacketError> {
         let mut buf: BytesMut = BytesMut::new();
@@ -251,17 +257,17 @@ impl IrohSendStream {
 }
 
 pub struct PacketSessionInfo<'a> {
-    id: sonic_rs::LazyValue<'a>,
-    closing: bool,
-    closing_bith: bool,
-    flags: u32
+    pub id: sonic_rs::LazyValue<'a>,
+    pub closing: bool,
+    pub closing_both: bool,
+    pub flags: u32
 }
 
-struct WebSocketPacketInfo {
-    id_path: Box<sonic_rs::JsonPointer>,
-    closing: bool,
-    closing_both: bool,
-    flags: u32
+pub struct WebSocketPacketInfo {
+    pub id_path: Box<sonic_rs::JsonPointer>,
+    pub closing: bool,
+    pub closing_both: bool,
+    pub flags: u32
 }
 pub struct WebSocketPacketsDatabase {
     map: hashbrown::HashMap<String, WebSocketPacketInfo, RandomState>
@@ -307,15 +313,15 @@ impl WebSocketPacketAnalyzer {
         let id = sonic_rs::get(data, &info.id_path)?;
         Ok(Some(PacketSessionInfo {
             id, closing: info.closing,
-            closing_bith: info.closing_both,
+            closing_both: info.closing_both,
             flags: info.flags}))
     }
 }
 
 pub struct BridgeSettings {
-    max_streams: AtomicUsize,
-    print_iroh_messages: AtomicBool,
-    print_websocket_messages: AtomicBool
+    pub max_streams: AtomicUsize,
+    pub print_iroh_messages: AtomicBool,
+    pub print_websocket_messages: AtomicBool
 }
 
 impl BridgeSettings {
@@ -362,7 +368,9 @@ impl WebSocketWrapper {
     }
 
     pub async fn close(&mut self) {
-        _ = self.send(Message::close(None, "")).await;
+        if let Err(e) = self.send(Message::close(None, "")).await {
+            error!("Error while sending end message to WebSocket: {}", e);
+        }
         
     }
 }
@@ -460,7 +468,7 @@ impl ConnectionBridge {
             let ret = ssmap.get(id);
             if let Some(r) = ret {
                 let iss = r.value();
-                iss.finish().await;
+                let _ = iss.finish().await;
             }
         }
         ssmap.remove(id);
@@ -474,8 +482,7 @@ impl ConnectionBridge {
         let _guard = StreamGuard(self.clone());
         let ctoken = self.token.child_token();
         let mut irs: IrohRecvStream = IrohRecvStream::new(stream);
-        let mut res: Result<(), GetIrohPacketError> = Ok(());
-        let mut stream_id = "".to_string();
+        let mut stream_id: String;
         let mut iroh_send_stream: Option<Arc<IrohSendStream>> = None;
         let snd = self.ws_send.clone();
         match ss_or_id {
@@ -491,7 +498,6 @@ impl ConnectionBridge {
                         Ok(packet) => packet,
                         Err(e) => {
                             error!("Read packet error: {}", e);
-                            res = Err(e);
                             self.shutdown();
                             None }
                     }
@@ -539,14 +545,14 @@ impl ConnectionBridge {
         let mut error = false;
         let mut closed = false;
         let mut ws = {
-            let mut o = self.websocket.lock().await.take();
+            let o = self.websocket.lock().await.take();
             match o {
                 Some(ws) => ws,
                 None => { return }
             }
         };
         let mut rcv = {
-            let mut o = self.ws_recv.lock().await.take();
+            let o = self.ws_recv.lock().await.take();
             match o {
                 Some(ws) => ws,
                 None => { return }
@@ -652,8 +658,8 @@ impl ConnectionBridge {
                                 self.increase_streams_num();
                                 tokio::spawn(self.clone().handle_recv_stream(recv, ConnectionBridgeSendStreamOrId::SendStream(iss)));
                             } else {
-                                send.finish();
-                                recv.stop(1u32.into());
+                                let _ = send.finish();
+                                let _ = recv.stop(1u32.into());
                             }
                         }
                     }

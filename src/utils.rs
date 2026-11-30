@@ -1,7 +1,6 @@
 
 use ahash::{HashSet, HashSetExt};
-use env_logger;
-use log::{debug, info, warn, error};
+use log::*;
 use rustls::{client::{VerifierBuilderError, WebPkiServerVerifier}, pki_types::{TrustAnchor, pem::PemObject}, server::WebPkiClientVerifier};
 use webpki::anchor_from_trusted_cert;
 use core::fmt;
@@ -11,12 +10,11 @@ use std::io::{Read, Write};
 use std::clone::Clone;
 use thiserror::Error;
 use iroh::{EndpointId, KeyParsingError, PublicKey, SecretKey};
-use iroh::endpoint::{Endpoint, BindError, presets, presets::Preset};
+use iroh::endpoint::{Endpoint, BindError, presets};
 use std::env;
 use std::sync::Arc;
-use std::boxed::Box;
 use directories::ProjectDirs;
-use tokio_rustls::{client::TlsConnector, rustls::crypto::CryptoProvider, server::TlsAcceptor};
+use tokio_rustls::{client::TlsConnector, server::TlsAcceptor};
 use tokio_rustls::rustls::
     {ClientConfig, ServerConfig, RootCertStore,
         pki_types::{CertificateDer, CertificateRevocationListDer, pem, PrivateKeyDer}};
@@ -24,7 +22,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 use http::uri::InvalidUri;
 use serde::{Serialize, Deserialize};
 
-use crate::{ALPNs};
+use crate::{ALPN_S};
 
 pub fn sec_to_string(sec: &SecretKey) -> String {
     return hex::encode(sec.to_bytes());
@@ -97,7 +95,7 @@ pub fn load_or_create_sec(path: &Path, break_on_error: bool) -> Result<SecretKey
 
 pub async fn create_endpoint(sec: SecretKey) -> Result<Endpoint, BindError> {
     return iroh::endpoint::Endpoint::builder(iroh::endpoint::presets::N0)
-        .alpns(ALPNs.to_vec())
+        .alpns(ALPN_S.to_vec())
         .secret_key(sec).bind().await;
 }
 
@@ -162,7 +160,7 @@ pub async fn create_endpoint_from_config(config: &EndpointConfig, dirs: &Directo
         load_or_create_sec(&path, true)?
     } else { SecretKey::generate() };
 
-    Ok(epb.alpns(ALPNs.to_vec())
+    Ok(epb.alpns(ALPN_S.to_vec())
         .secret_key(sec).bind().await?)
 }
 
@@ -352,7 +350,7 @@ pub fn load_cert(path: &Path) -> Result<CertificateDer<'static>, CertLoadingErro
     match load_cert_from_pem(path) {
         Ok(cert) => Ok(cert),
         Err(e1) => match &e1 {
-            pem::Error::Io(e2) => Err(e1.into()),
+            pem::Error::Io(_e2) => Err(e1.into()),
             _ => {
                 load_cert_from_der(path).map_err(CertLoadingError::from)
             }
@@ -364,7 +362,7 @@ pub fn load_certs(path: &Path, br_on_err: bool) -> Result<Vec<CertificateDer<'st
     match load_certs_from_pem(path, br_on_err) {
         Ok(certs) => Ok(certs),
         Err(e1) => match &e1 {
-            pem::Error::Io(e2) => Err(e1.into()),
+            pem::Error::Io(_e2) => Err(e1.into()),
             _ => {
                 match load_cert_from_der(path) {
                     Ok(cert) => Ok(Vec::from([cert])),
@@ -399,7 +397,7 @@ pub fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, PrivateKeyError> 
     match load_key_pem(path) {
         Ok(key) => Ok(key),
         Err(e1) => match &e1 {
-            PrivateKeyError::PemError(Io) => Err(e1.into()),
+            PrivateKeyError::PemError(_io) => Err(e1.into()),
             _ => { load_key_der(path) }
         }
     }
