@@ -9,7 +9,7 @@ use std::fs::{File};
 use std::io::{Read, Write};
 use std::clone::Clone;
 use thiserror::Error;
-use iroh::{EndpointId, KeyParsingError, PublicKey, SecretKey};
+use iroh::{EndpointId, KeyParsingError, PublicKey, RelayMap, RelayMode, RelayUrl, RelayUrlParseError, SecretKey};
 use iroh::endpoint::{Endpoint, BindError, presets};
 use std::env;
 use std::sync::Arc;
@@ -101,6 +101,8 @@ pub async fn create_endpoint(sec: SecretKey) -> Result<Endpoint, BindError> {
 
 #[derive(Error, Debug)]
 pub enum CreationError {
+    #[error("Bad relay mode: {0}")]
+    BadRelayMode(String),
     #[error("Bad preset: {0}")]
     BadPreset(String),
     #[error("IO error: {0}")]
@@ -116,12 +118,16 @@ pub enum CreationError {
     #[error("Error while creating TLS connector: {0}")]
     TlsConnectorCreationError(#[from] TlsConnectorCreationError),
     #[error("TlsAcceptor creation error: {0}")]
-    TlsAcceptorCreationError(#[from] TlsAcceptorCreationError)
+    TlsAcceptorCreationError(#[from] TlsAcceptorCreationError),
+    #[error("Relay url parse error: {0}")]
+    RelayUrlParseError(#[from] RelayUrlParseError)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct EndpointConfig {
     pub preset: String,
+    pub relay_mode: String,
+    pub relays: Vec<String>,
     pub secret_key_file: Option<String>
 }
 
@@ -129,6 +135,8 @@ impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
             preset: "N0".to_string(),
+            relay_mode: "Default".to_string(),
+            relays: Vec::new(),
             secret_key_file: Some("secret.prv".to_string())
         }
     }
@@ -137,12 +145,29 @@ impl Default for EndpointConfig {
 impl EndpointConfig {
     pub fn dump(&self) {
         println!("preset: {:?}", self.preset);
+        println!("relay_mode: {:?}", self.relay_mode);
+        println!("relays: {:?}", self.relays);
         println!("secret_key_file: {:?}", self.secret_key_file);
     }
 }
 
+fn relay_map_from_strs(vec: &Vec<String>) -> Result<RelayMap, RelayUrlParseError> {
+    let mut ret = Vec::<RelayUrl>::new();
+    for s in vec {
+        match RelayUrl::from_str(s) {
+            Err(e) => {
+                error!("Error while parsing relay url {:?}: {}", s, e);
+                return Err(e)
+            },
+            Ok(url) => ret.push(url)
+        }
+        
+    }
+    Ok(RelayMap::from_iter(ret))
+}
+
 pub async fn create_endpoint_from_config(config: &EndpointConfig, dirs: &Directories) -> Result<Endpoint, CreationError> {
-    let epb = match config.preset.as_str() {
+    let mut epb = match config.preset.as_str() {
         "Empty" => Endpoint::builder(presets::Empty),
         "Minimal" => Endpoint::builder(presets::Minimal),
         "N0" => Endpoint::builder(presets::N0),
@@ -159,6 +184,16 @@ pub async fn create_endpoint_from_config(config: &EndpointConfig, dirs: &Directo
         }
         load_or_create_sec(&path, true)?
     } else { SecretKey::generate() };
+
+    let relay_mode = match config.relay_mode.as_str() {
+        "Disabled" => RelayMode::Disabled,
+        "Default" => RelayMode::Default,
+        "Staging" => RelayMode::Staging,
+        "Custom" => RelayMode::Custom(relay_map_from_strs(&config.relays)?),
+        _ => { return Err(CreationError::BadRelayMode(config.relay_mode.clone())) }
+    };
+
+    epb = epb.relay_mode(relay_mode);
 
     Ok(epb.alpns(ALPN_S.to_vec())
         .secret_key(sec).bind().await?)
