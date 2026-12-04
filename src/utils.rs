@@ -1,6 +1,7 @@
 
 use ahash::{HashSet, HashSetExt};
 use log::*;
+use sonic_rs;
 use rustls::{client::{VerifierBuilderError, WebPkiServerVerifier}, pki_types::{TrustAnchor, pem::PemObject}, server::WebPkiClientVerifier};
 use webpki::anchor_from_trusted_cert;
 use core::fmt;
@@ -22,7 +23,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 use http::uri::InvalidUri;
 use serde::{Serialize, Deserialize};
 
-use crate::{ALPN_S};
+use crate::{ALPN_S, WebSocketPacketsDatabase};
 
 pub fn sec_to_string(sec: &SecretKey) -> String {
     return hex::encode(sec.to_bytes());
@@ -31,6 +32,35 @@ pub fn sec_to_string(sec: &SecretKey) -> String {
 pub fn pub_to_string(id: &EndpointId) -> String {
     return hex::encode(id.as_bytes());
 }
+
+impl WebSocketPacketsDatabase {
+    pub fn new_relay_default() -> Self {
+        let mut db = Self::new();
+
+        db.add("EVENT", &sonic_rs::pointer![1], false, false, false);
+        db.add("OK", &sonic_rs::pointer![1], true, false, true);
+        db.add("EOSE", &sonic_rs::pointer![1], false, false, false);
+        db.add("CLOSED", &sonic_rs::pointer![1], true, false, false);
+        db.add("NEG-ERR", &sonic_rs::pointer![1], true, true, false);
+        db.add("NEG-MSG", &sonic_rs::pointer![1], false, false, false);
+
+        return db;
+    }
+
+    pub fn new_client_default() -> Self {
+        let mut db = Self::new();
+
+        db.add("EVENT", &sonic_rs::pointer![1, "id"], false, false, true);
+        db.add("REQ", &sonic_rs::pointer![1], false, false, false);
+        db.add("CLOSE", &sonic_rs::pointer![1], true, false, false);
+        db.add("NEG-OPEN", &sonic_rs::pointer![1], false, false, false);
+        db.add("NEG-MSG", &sonic_rs::pointer![1], false, false, false);
+        db.add("NEG-CLOSE", &sonic_rs::pointer![1], true, true, false);
+
+        return db;
+    }
+}
+
 
 #[derive(Error, Debug)]
 pub enum LoadSecretKeyError {

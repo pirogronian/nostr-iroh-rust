@@ -3,7 +3,7 @@ use iroh::{EndpointAddr, endpoint::{Connection, Endpoint, RecvStream, presets}};
 use log::*;
 use tokio;
 
-use crate::{IrohRecvStream, IrohSendStream, IrohPacket, ALPN};
+use crate::{IrohRecvStream, IrohSendStream, PacketPayload, ALPN};
 
 pub async fn test_relay_iroh_packet_receiver(stream: RecvStream) {
     let mut rs = IrohRecvStream::new(stream);
@@ -12,7 +12,7 @@ pub async fn test_relay_iroh_packet_receiver(stream: RecvStream) {
         match ret {
             Ok(o) => {
                 match o {
-                    Some(p) => { p.dump(); },
+                    Some(p) => { println!("{:?}", p.as_str()) },
                     None => { debug!("Stream closed."); break; }
                 }
             },
@@ -74,7 +74,7 @@ pub async fn test_client_iroh_packet_sender(addr: EndpointAddr) {
     }
     let stream = ret_stream.unwrap();
     let sstream = IrohSendStream::new(stream);
-    let packet = IrohPacket::new_sent(13, "id123", "Kubuś Puchatek");
+    let packet = PacketPayload::Owned("Kubuś Puchatek".to_string());
     let ret_send = sstream.send_packet(&packet).await;
     if let Err(e) = ret_send { error!("Error while sending test packet to relay: {}", e); }
     let _ = sstream.finish().await;

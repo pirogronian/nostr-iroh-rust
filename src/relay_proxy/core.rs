@@ -7,27 +7,10 @@ use std::sync::atomic::*;
 use tokio_util::sync::CancellationToken;
 use std::sync::Arc;
 use dashmap::DashMap;
-use sonic_rs::pointer;
 use tokio_websockets::{ClientBuilder, Connector};
 
-use crate::{ConnectionBridge, IrohPacket, BridgeSettings,
-    WebSocketPacketAnalyzer, WebSocketPacketsDatabase, WebSocketWrapper};
-
-impl WebSocketPacketsDatabase {
-    pub fn new_proxy_default() -> Self {
-        let mut db = Self::new();
-
-        db.add("EVENT", &pointer![1], false, false, 0);
-        db.add("OK", &pointer![1], true, false, IrohPacket::EPHEMERAL);
-        db.add("EOSE", &pointer![1], false, false, 0);
-        db.add("CLOSED", &pointer![1], true, false, 0);
-        db.add("NEG-ERR", &pointer![1], true, true, 0);
-        db.add("NEG-MSG", &pointer![1], false, false, 0);
-
-        return db;
-    }
-}
-
+use crate::{ConnectionBridge, BridgeSettings, WebSocketPacketAnalyzer,
+    WebSocketPacketsDatabase, WebSocketWrapper};
 struct BridgeGuard(Arc<RelayProxy>);
 
 impl Drop for BridgeGuard {
@@ -53,8 +36,9 @@ pub struct RelayProxy {
 impl RelayProxy {
     pub fn new(ep: Endpoint, remote_uri: Uri, connector: Option<Connector>,
         bridge_settings: Arc<BridgeSettings>, max_connections: usize) -> Self {
-        let db = Arc::new(WebSocketPacketsDatabase::new_proxy_default());
-        let analyzer = Arc::new(WebSocketPacketAnalyzer::new(db));
+        let rl_db = Arc::new(WebSocketPacketsDatabase::new_relay_default());
+        let cl_db = Arc::new(WebSocketPacketsDatabase::new_client_default());
+        let analyzer = Arc::new(WebSocketPacketAnalyzer::new(rl_db, cl_db));
 
         return Self {
             endpoint: ep,
@@ -121,8 +105,8 @@ impl RelayProxy {
 
                 let id = iroh_conn.stable_id();
                 let cb = ConnectionBridge::new(
-                    iroh_conn, WebSocketWrapper::MaybeTls(ws_conn),
-                    self3.analyzer.clone(), self3.bridge_settings.clone(), &self3.token);
+                    iroh_conn, WebSocketWrapper::MaybeTls(ws_conn), self3.analyzer.clone(),
+                    true, self3.bridge_settings.clone(), &self3.token);
 
                 let cbp = Arc::new(cb);
                 let handle1 = tokio::spawn(cbp.clone().handle_connection());

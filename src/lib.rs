@@ -1,7 +1,7 @@
 
 use std::vec::Vec;
 use std::sync::LazyLock;
-use bytes::{Bytes, BytesMut, BufMut};
+use bytes::{Bytes, BytesMut, BufMut, Buf};
 use thiserror::Error;
 use std::convert::TryInto;
 use std::array::TryFromSliceError;
@@ -71,34 +71,6 @@ impl<'a> PacketPayload<'a> {
         }
     }
 }
-pub struct IrohPacket<'a> {
-    pub flags: u32,
-    pub id: String,
-    pub payload: PacketPayload<'a>
-}
-
-impl<'a> IrohPacket<'a> {
-    pub const EPHEMERAL: u32 = 1;
-    fn is_ephemeral(&self) -> bool {
-        IrohPacket::EPHEMERAL & self.flags > 0
-    }
-    fn is_persistent(&self) -> bool {
-        IrohPacket::EPHEMERAL & self.flags == 0
-    }
-    fn new_sent(flags: u32, id: &str, payload: &'a str) -> IrohPacket<'a> {
-        return IrohPacket { flags: flags, id: id.to_string(), payload: PacketPayload::Borrowed(payload) }
-    }
-    fn new_received(flags: u32, id: &str, payload: &str) -> IrohPacket<'a> {
-        return IrohPacket { flags: flags, id: id.to_string(), payload: PacketPayload::Owned(payload.to_string()) }
-    }
-    fn dump(&self) {
-        println!("Packet from client:");
-        println!("Flags: {}", self.flags);
-        println!("Id: ({}) \"{}\"", self.id.len(), self.id);
-        println!("Payload: ({}) \"{}\"", self.payload.as_str().len(), self.payload.as_str());
-        println!("-------------------------");
-    }
-}
 
 #[derive(Error, Debug)]
 pub enum GetIrohPacketError {
@@ -142,20 +114,18 @@ impl IrohRecvStream {
         ret
     }
 
-    async fn read_packet<'a>(&mut self) -> Result<Option<IrohPacket<'a>>, GetIrohPacketError> {
-        let mut packet: IrohPacket = IrohPacket::new_received(0, "", "");
-        let id_len;
+    async fn read_packet<'a>(&mut self) -> Result<Option<PacketPayload<'a>>, GetIrohPacketError> {
         let payl_len;
+        let payload: PacketPayload;
         if self.current_chunk.len() == 0 {
             let op = self.stream.read_chunk(Self::MAX_CHUNK_SIZE).await?;
             if op == None { return Ok(None) }
             self.current_chunk = op.unwrap();
         }
-        if self.current_chunk.len() >= 12 {
-            packet.flags = u32::from_be_bytes(self.current_chunk[..4].try_into()?);
-            id_len = u32::from_be_bytes(self.current_chunk[4..8].try_into()?) as usize;
-            payl_len = u32::from_be_bytes(self.current_chunk[8..12].try_into()?) as usize;
-            let _ = self.current_chunk.split_to(12);
+
+        if self.current_chunk.len() >= 4 {
+            payl_len = u32::from_be_bytes(self.current_chunk[0..4].try_into()?) as usize;
+            self.current_chunk.advance(4);
         } else {
             let mut buf: BytesMut = BytesMut::new();
             buf.extend_from_slice(&self.current_chunk);
@@ -163,44 +133,20 @@ impl IrohRecvStream {
                 let op = self.stream.read_chunk(Self::MAX_CHUNK_SIZE).await?;
                 if op == None { return Err(UnexpectedEOS) }
                 self.current_chunk = op.unwrap();
-                if buf.len() + self.current_chunk.len() > 12 {
-                    let rest = self.current_chunk.split_to(12 - buf.len());
+                if buf.len() + self.current_chunk.len() > 4 {
+                    let rest = self.current_chunk.split_to(4 - buf.len());
                     buf.extend_from_slice(&rest);
                     break;
                 }
                 buf.extend_from_slice(&self.current_chunk);
-                if buf.len() == 12 { break }
+                if buf.len() == 4 { break }
             }
-            packet.flags = u32::from_be_bytes(buf[..4].try_into()?);
-            id_len = u32::from_be_bytes(buf[4..8].try_into()?) as usize;
-            payl_len = u32::from_be_bytes(buf[8..12].try_into()?) as usize;
+            payl_len = u32::from_be_bytes(buf[0..4].try_into()?) as usize;
         }
 
-        if self.current_chunk.len() >= id_len {
-            let rest = self.current_chunk.split_to(id_len);
-            packet.id = rest.into_utf8_string()?;
-        } else {
-            let mut buf: BytesMut = BytesMut::new();
-            if self.current_chunk.len() > 0 { buf.extend_from_slice(&self.current_chunk); }
-            loop {
-                let op = self.stream.read_chunk(Self::MAX_CHUNK_SIZE).await?;
-                if op == None { return Err(UnexpectedEOS) }
-                self.current_chunk = op.unwrap();
-                if self.current_chunk.len() + buf.len() >= id_len {
-                    let rest = self.current_chunk.split_to(id_len - buf.len());
-                    if buf.len() > 0 {
-                        buf.extend_from_slice(&rest);
-                        packet.id = buf.into_utf8_string()?;
-                    } else {
-                        packet.id = rest.into_utf8_string()?;
-                    }
-                    break;
-                } else { buf.extend_from_slice(&self.current_chunk); }
-            }
-        }
         if self.current_chunk.len() >= payl_len {
             let rest = self.current_chunk.split_to(payl_len);
-            packet.payload = PacketPayload::Owned(rest.into_utf8_string()?);
+            payload = PacketPayload::Owned(rest.into_utf8_string()?);
         } else {
             let mut buf = BytesMut::new();
             if self.current_chunk.len() > 0 { buf.extend_from_slice(&self.current_chunk); }
@@ -212,15 +158,15 @@ impl IrohRecvStream {
                     let rest = self.current_chunk.split_to(payl_len - buf.len());
                     if buf.len() > 0 {
                         buf.extend_from_slice(&rest);
-                        packet.payload = PacketPayload::Owned(buf.into_utf8_string()?);
+                        payload = PacketPayload::Owned(buf.into_utf8_string()?);
                     } else {
-                        packet.payload = PacketPayload::Owned(rest.into_utf8_string()?);
+                        payload = PacketPayload::Owned(rest.into_utf8_string()?);
                     }
                     break;
                 } else { buf.extend_from_slice(&self.current_chunk); }
             }
         }
-        return Ok(Some(packet));
+        return Ok(Some(payload));
     }
 }
 
@@ -241,15 +187,11 @@ impl IrohSendStream {
         ret
     }
 
-    pub async fn send_packet(&self, packet: &IrohPacket<'_>) -> Result<(), SendIrohPacketError> {
+    pub async fn send_packet(&self, packet: &PacketPayload<'_>) -> Result<(), SendIrohPacketError> {
         let mut buf: BytesMut = BytesMut::new();
-        buf.put_u32(packet.flags);
-        let id_len: u32 = packet.id.len().try_into()?;
-        buf.put_u32(id_len);
-        let payload = packet.payload.as_str();
+        let payload = packet.as_str();
         let payl_len: u32 = payload.len().try_into()?;
         buf.put_u32(payl_len);
-        buf.extend_from_slice(packet.id.as_bytes());
         buf.extend_from_slice(payload.as_bytes());
         self.stream.lock().await.write_chunk(buf.freeze()).await?;
         Ok(())
@@ -260,14 +202,14 @@ pub struct PacketSessionInfo<'a> {
     pub id: sonic_rs::LazyValue<'a>,
     pub closing: bool,
     pub closing_both: bool,
-    pub flags: u32
+    pub ephemeral: bool
 }
 
 pub struct WebSocketPacketInfo {
     pub id_path: Box<sonic_rs::JsonPointer>,
     pub closing: bool,
     pub closing_both: bool,
-    pub flags: u32
+    pub ephemeral: bool
 }
 pub struct WebSocketPacketsDatabase {
     map: hashbrown::HashMap<String, WebSocketPacketInfo, RandomState>
@@ -282,12 +224,12 @@ impl WebSocketPacketsDatabase {
 
     pub fn add(&mut self,
         cmd: &str, ptr: &JsonPointer, closing: bool,
-        closing_both: bool, flags: u32)
+        closing_both: bool, eph: bool)
     {
         self.map.insert(format!("\"{}\"", cmd), WebSocketPacketInfo
         {
             id_path: ptr.to_vec().into_boxed_slice(),
-            closing: closing, closing_both: closing_both, flags: flags
+            closing: closing, closing_both: closing_both, ephemeral: eph
         });
     }
 
@@ -297,24 +239,42 @@ impl WebSocketPacketsDatabase {
 }
 
 pub struct WebSocketPacketAnalyzer {
-    db: Arc<WebSocketPacketsDatabase>
+    relay_db: Arc<WebSocketPacketsDatabase>,
+    client_db: Arc<WebSocketPacketsDatabase>
 }
 
 impl WebSocketPacketAnalyzer {
-    pub fn new(db: Arc<WebSocketPacketsDatabase>) -> Self {
-        Self { db: db }
+    pub fn new(relay_db: Arc<WebSocketPacketsDatabase>, client_db: Arc<WebSocketPacketsDatabase>) -> Self {
+        Self { relay_db: relay_db, client_db: client_db }
     }
 
-    pub fn get_info<'s>(&self, data: &'s str) -> Result<Option<PacketSessionInfo<'s>>, sonic_rs::Error> {
+    fn get_info<'s>(&self, db: &Arc<WebSocketPacketsDatabase>, data: &'s str)
+        -> Result<Option<PacketSessionInfo<'s>>, sonic_rs::Error> {
         let ret_cmd = sonic_rs::get(data, sonic_rs::pointer![0])?;
         let cmd = ret_cmd.as_raw_str();
-        let Some(info) = self.db.get(cmd)
+        let Some(info) = db.get(cmd)
         else { return Ok(None) };
         let id = sonic_rs::get(data, &info.id_path)?;
         Ok(Some(PacketSessionInfo {
             id, closing: info.closing,
             closing_both: info.closing_both,
-            flags: info.flags}))
+            ephemeral: info.ephemeral}))
+    }
+
+    pub fn get_relay_packet_info<'s>(&self, data: &'s str)
+        -> Result<Option<PacketSessionInfo<'s>>, sonic_rs::Error> {
+        self.get_info(&self.relay_db, data)
+    }
+
+    pub fn get_client_packet_info<'s>(&self, data: &'s str)
+        -> Result<Option<PacketSessionInfo<'s>>, sonic_rs::Error> {
+        self.get_info(&self.client_db, data)
+    }
+
+    pub fn get_packet_info<'s>(&self, data: &'s str, relay_side: bool)
+        -> Result<Option<PacketSessionInfo<'s>>, sonic_rs::Error> {
+        let db = if relay_side { &self.relay_db } else { &self.client_db };
+        self.get_info(db, data)
     }
 }
 
@@ -383,6 +343,7 @@ pub struct ConnectionBridge {
     ephemeral_send_streams: IrohSendStreamMap,
     persistent_send_streams: IrohSendStreamMap,
     analyzer: Arc<WebSocketPacketAnalyzer>,
+    relay_side: bool,
     token: CancellationToken,
     pub settings: Arc<BridgeSettings>
 }
@@ -402,7 +363,7 @@ impl Drop for StreamGuard {
 
 impl ConnectionBridge {
     pub fn new(conn: Connection, wsc: WebSocketWrapper, analyzer: Arc<WebSocketPacketAnalyzer>,
-        settings: Arc<BridgeSettings>, token: &CancellationToken) -> Self {
+        relay_side: bool, settings: Arc<BridgeSettings>, token: &CancellationToken) -> Self {
         let (snd, rcv) = mpsc::channel::<Message>(16);
         Self { connection: conn,
             websocket: Mutex::new(Some(wsc)),
@@ -411,23 +372,15 @@ impl ConnectionBridge {
             streams_num: AtomicUsize::new(0),
             ephemeral_send_streams: IrohSendStreamMap::with_hasher(ahash::RandomState::new()),
             persistent_send_streams: IrohSendStreamMap::with_hasher(ahash::RandomState::new()),
-            analyzer: analyzer, token: token.child_token(), settings: settings }
+            analyzer: analyzer, relay_side: relay_side, token: token.child_token(), settings: settings }
     }
 
     pub fn shutdown(&self) {
         self.token.cancel();
     }
 
-    pub fn is_ephemeral(&self, flags: u32) -> bool {
-        return flags & IrohPacket::EPHEMERAL > 0;
-    }
-
-    pub fn is_persistent(&self, flags: u32) -> bool {
-        return flags & IrohPacket::EPHEMERAL == 0;
-    }
-
-    pub fn get_send_streams_container(&self, flags: u32) -> &IrohSendStreamMap {
-        if self.is_ephemeral(flags) { return &self.ephemeral_send_streams }
+    pub fn get_send_streams_container(&self, ephemeral: bool) -> &IrohSendStreamMap {
+        if ephemeral { return &self.ephemeral_send_streams }
         return &self.persistent_send_streams
     }
 
@@ -444,26 +397,18 @@ impl ConnectionBridge {
         return self.streams_num.fetch_sub(1, Ordering::AcqRel)
     }
 
-    pub async fn get_or_open_send_stream(self: &Arc<Self>, mut id: &str,
-        flags: u32) -> Result<Arc<IrohSendStream>, ConnectionError> {
-        let ssmap = self.get_send_streams_container(flags);
+    pub async fn get_or_open_send_stream(self: &Arc<Self>, id: &str,
+        ephemeral: bool) -> Result<Arc<IrohSendStream>, ConnectionError> {
+        let ssmap = self.get_send_streams_container(ephemeral);
         if let Some(r) = ssmap.get(id) {
             return Ok(r.value().clone())
         }
-        
-        let max_streams = self.settings.max_streams.load(Ordering::Acquire);
-        if max_streams > 0 && self.get_streams_num() >= max_streams {
-            id = "";
-            if let Some(r) = ssmap.get(id) {
-                return Ok(r.value().clone())
-            }
-        }
 
-        self.clone().open_stream(id, flags).await
+        self.clone().open_stream(id, ephemeral).await
     }
 
-    pub async fn remove_send_stream(self: &Arc<Self>, id: &str, flags: u32, finish: bool) {
-        let ssmap = self.get_send_streams_container(flags);
+    pub async fn remove_send_stream(self: &Arc<Self>, id: &str, ephemeral: bool, finish: bool) {
+        let ssmap = self.get_send_streams_container(ephemeral);
         if finish {
             let ret = ssmap.get(id);
             if let Some(r) = ret {
@@ -491,7 +436,7 @@ impl ConnectionBridge {
         };
         let mut first_packet = true;
         loop {
-            let packet_op: Option<IrohPacket> = tokio::select! {
+            let packet_op: Option<PacketPayload> = tokio::select! {
                 _ = ctoken.cancelled() => { None }
                 packet_result = irs.read_packet() => {
                     match packet_result {
@@ -508,14 +453,30 @@ impl ConnectionBridge {
                 None => { debug!("Stream closed."); break },
                 Some(packet) => {
                     if first_packet && let Some(s) = iroh_send_stream.take() {
-                        stream_id = packet.id; first_packet = false;
-                        let ssmap = self.get_send_streams_container(packet.flags);
+                        let ephemeral: bool;
+                        match self.analyzer.get_packet_info(&packet.as_str(), !self.relay_side) {
+                            Err(e) => {
+                                error!("Error while analyzing first message from Iroh stream: {e}");
+                                break;
+                            }
+                            Ok(info_o) => {
+                                if let Some(info) = info_o {
+                                    stream_id = info.id.to_string();
+                                    ephemeral = info.ephemeral;
+                                } else {
+                                    stream_id = String::new();
+                                    ephemeral = false;
+                                }
+                            }
+                        };
+                        first_packet = false;
+                        let ssmap = self.get_send_streams_container(ephemeral);
                         if ssmap.contains_key(&stream_id) {
                             error!("Another stream with id {} already registered!", stream_id);
                         }
                         ssmap.insert(stream_id.clone(), s);
                     }
-                    if let Err(e) = snd.send(Message::text(packet.payload.to_string())).await {
+                    if let Err(e) = snd.send(Message::text(packet.to_string())).await {
                         error!("Error while sending WebSocket message into queue: {e}");
                         self.shutdown();
                         break;
@@ -525,10 +486,10 @@ impl ConnectionBridge {
         }
     }
 
-    pub async fn open_stream(self: Arc<Self>, id: &str, flags: u32) -> Result<Arc<IrohSendStream>, ConnectionError> {
+    pub async fn open_stream(self: Arc<Self>, id: &str, ephemeral: bool) -> Result<Arc<IrohSendStream>, ConnectionError> {
         let (send, recv) = self.connection.open_bi().await?;
         let iss = Arc::new(IrohSendStream::new(send));
-        let ssmap = self.get_send_streams_container(flags);
+        let ssmap = self.get_send_streams_container(ephemeral);
         ssmap.insert(id.to_string(), iss.clone());
         let self_clone = Arc::clone(&self);
         let arg = ConnectionBridgeSendStreamOrId::StreamExternalId(id.to_string());
@@ -601,29 +562,28 @@ impl ConnectionBridge {
                                         println!("{}", data);
                                         println!("<------| :Websocket message |------");
                                     }
-                                    let res_info = analyzer.get_info(data);
+                                    let res_info = analyzer.get_packet_info(data, self.relay_side);
                                     match res_info {
                                         Err(e) => { error!("Error while analyzing packet from WebSocket: {}", e); },
                                         Ok(o_info) => {
                                             let mut id: String = String::new();
-                                            let mut flags: u32 = 0;
                                             let mut closing = false;
+                                            let mut ephemeral = false;
                                             if let Some(info) = o_info {
                                                 id = info.id.to_string();
-                                                flags = info.flags;
                                                 closing = info.closing;
+                                                ephemeral = info.ephemeral;
                                             }
-                                            let iss_ret = self.get_or_open_send_stream(&id, flags).await;
+                                            let iss_ret = self.get_or_open_send_stream(&id, ephemeral).await;
                                             if let Ok(iss) = iss_ret {
-                                                let packet = IrohPacket::new_sent(flags, &id, data);
-                                                let send_ret = iss.send_packet(&packet).await;
+                                                let send_ret = iss.send_packet(&PacketPayload::Borrowed(data)).await;
                                                 if let Err(e) = send_ret {
                                                     error!("Error while sending packet to Iroh stream: {}", e);
                                                     error = true;
                                                     break;
                                                 }
                                                 if closing {
-                                                    self.remove_send_stream(&id, flags, true).await;
+                                                    self.remove_send_stream(&id, ephemeral, true).await;
                                                 }
                                             }
                                         }
