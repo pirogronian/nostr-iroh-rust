@@ -21,6 +21,8 @@ impl WebSocketPacketsDatabase {
         db.add("OK", &pointer![1], true, false, IrohPacket::EPHEMERAL);
         db.add("EOSE", &pointer![1], false, false, 0);
         db.add("CLOSED", &pointer![1], true, false, 0);
+        db.add("NEG-ERR", &pointer![1], true, true, 0);
+        db.add("NEG-MSG", &pointer![1], false, false, 0);
 
         return db;
     }
