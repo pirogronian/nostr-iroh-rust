@@ -300,30 +300,62 @@ type IrohSendStreamMap = dashmap::DashMap<String, Arc<IrohSendStream>, ahash::Ra
 pub type VariantWebSocket = WebSocketStream<variant_stream::VariantStream>;
 pub type MaybeTlsWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+pub struct MPSCTransport<T> {
+    pub sender: mpsc::Sender<T>,
+    pub receiver: mpsc::Receiver<T>
+}
+
+impl<T> MPSCTransport<T> {
+    pub fn channel(buffer: usize) -> (Self, Self) {
+        let (s1, r1) = mpsc::channel::<T>(buffer);
+        let (s2, r2) = mpsc::channel::<T>(buffer);
+        (Self { sender: s1, receiver: r2 }, Self { sender: s2, receiver: r1 })
+    }
+}
+
+pub type WebsocketMPSC = MPSCTransport<tokio_websockets::Message>;
+
 pub enum WebSocketWrapper {
     Variant(VariantWebSocket),
-    MaybeTls(MaybeTlsWebSocket)
+    MaybeTls(MaybeTlsWebSocket),
+    MPSC(WebsocketMPSC)
+}
+
+#[derive(Error, Debug)]
+pub enum WebSocketWrapperSendError {
+    #[error("tokio_websocket error: {0}")]
+    TokioWebSocketError(#[from] tokio_websockets::Error),
+    #[error("tokio::sync::mpsc::Sender error: {0}")]
+    MPSCError(#[from] mpsc::error::SendError<tokio_websockets::Message>)
 }
 
 impl WebSocketWrapper {
     pub async fn recv(&mut self) -> Option<Result<tokio_websockets::Message, tokio_websockets::Error>> {
         return match self {
             Self::Variant(v) => v.next().await,
-            Self::MaybeTls(v) => v.next().await
+            Self::MaybeTls(v) => v.next().await,
+            Self::MPSC(v) => {
+                match v.receiver.recv().await {
+                    None => None,
+                    Some(msg) => Some(Ok(msg))
+                }
+            }
         }
     }
 
-    pub async fn send(&mut self, msg: tokio_websockets::Message) -> Result<(), tokio_websockets::Error> {
+    pub async fn send(&mut self, msg: tokio_websockets::Message) -> Result<(), WebSocketWrapperSendError> {
         return match self {
-            Self::Variant(v) => v.send(msg).await,
-            Self::MaybeTls(v) => v.send(msg).await,
+            Self::Variant(v) => Ok(v.send(msg).await?),
+            Self::MaybeTls(v) => Ok(v.send(msg).await?),
+            Self::MPSC(v) => Ok(v.sender.send(msg).await?)
         }
     }
 
     pub async fn flush(&mut self) -> Result<(), tokio_websockets::Error> {
         return match self {
             Self::Variant(v) => v.flush().await,
-            Self::MaybeTls(v) => v.flush().await
+            Self::MaybeTls(v) => v.flush().await,
+            Self::MPSC(_) => Ok(())
         }
     }
 
@@ -331,9 +363,12 @@ impl WebSocketWrapper {
         if let Err(e) = self.send(Message::close(None, "")).await {
             error!("Error while sending end message to WebSocket: {}", e);
         }
-        
+        if let WebSocketWrapper::MPSC(v) = self {
+            v.receiver.close();
+        }
     }
 }
+
 pub struct ConnectionBridge {
     connection: Connection,
     websocket: Mutex<Option<WebSocketWrapper>>,
