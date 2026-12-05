@@ -72,6 +72,7 @@ pub enum LoadSecretKeyError {
 
 pub fn load_or_create_sec(path: &Path, break_on_error: bool) -> Result<SecretKey, LoadSecretKeyError> {
     let mut sec = SecretKey::generate();
+    if path.is_empty() { return Ok(sec) }
     if path.exists() {
         match File::open(&path) {
             Err(e) => {
