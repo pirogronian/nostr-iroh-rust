@@ -3,6 +3,8 @@ use ahash::{HashSet, HashSetExt};
 use log::*;
 use sonic_rs;
 use rustls::{client::{VerifierBuilderError, WebPkiServerVerifier}, pki_types::{TrustAnchor, pem::PemObject}, server::WebPkiClientVerifier};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use webpki::anchor_from_trusted_cert;
 use core::fmt;
 use std::{fs, path::{Component, Path, PathBuf}, str::FromStr};
@@ -10,7 +12,7 @@ use std::fs::{File};
 use std::io::{Read, Write};
 use std::clone::Clone;
 use thiserror::Error;
-use iroh::{EndpointId, KeyParsingError, PublicKey, RelayMap, RelayMode, RelayUrl, RelayUrlParseError, SecretKey};
+use iroh::{EndpointId, KeyParsingError, PublicKey, RelayMap, RelayMode, RelayUrl, RelayUrlParseError, SecretKey, endpoint};
 use iroh::endpoint::{Endpoint, BindError, presets};
 use std::env;
 use std::sync::Arc;
@@ -23,7 +25,7 @@ use webpki_roots::TLS_SERVER_ROOTS;
 use http::uri::InvalidUri;
 use serde::{Serialize, Deserialize};
 
-use crate::{ALPN_S, WebSocketPacketsDatabase};
+use crate::{ALPN, ALPN_S, BridgeSettings, ConnectionBridge, WebSocketPacketAnalyzer, WebSocketPacketsDatabase, WebsocketMPSC};
 
 pub fn sec_to_string(sec: &SecretKey) -> String {
     return hex::encode(sec.to_bytes());
@@ -804,4 +806,143 @@ pub fn create_tls_acceptor_from_config(config: &TlsAcceptorConfig, br_on_err: bo
     let pk = load_key(&config.secret_key_file)?;
 
     create_tls_acceptor(chain, pk).map_err(TlsAcceptorCreationError::from)
+}
+
+pub struct RelaySocket {
+    pub endpoint: Endpoint,
+    bridge: Option<Arc<ConnectionBridge>>,
+    socket: Option<WebsocketMPSC>
+}
+
+#[derive(Debug, Error)]
+pub enum RelaySocketError {
+    #[error("Iroh endpoint bind error: {0}")]
+    BindError(#[from] BindError),
+    #[error("Iroh endpoint connect error: {0}")]
+    ConnectError(#[from] endpoint::ConnectError),
+    #[error("Iroh endpoint connection error: {0}")]
+    ConnectionError(#[from] endpoint::ConnectionError),
+    #[error("Socket not connected")]
+    NotConnectedError,
+    #[error("Socket already connected")]
+    AlreadyConnectedError,
+    #[error("Send error: {0}")]
+    SendError(#[from] mpsc::error::SendError<tokio_websockets::Message>),
+    #[error("Socket stopped")]
+    StoppedError
+}
+
+impl RelaySocket {
+    pub fn from_endpoint(ep: Endpoint) -> Self {
+        Self { endpoint: ep, bridge: None, socket: None }
+    }
+
+    pub async fn new() -> Result<Self, BindError> {
+        let sec = SecretKey::generate();
+        let ep = create_endpoint(sec).await?;
+        Ok(Self::from_endpoint(ep))
+    }
+
+    pub fn is_active(&self) -> bool {
+        match &self.bridge {
+            None => false,
+            Some(br) => {
+                !br.token.is_cancelled()
+            }
+        }
+    }
+
+    pub fn can_send(&self) -> Result<(), RelaySocketError> {
+        match &self.bridge {
+            None => Err(RelaySocketError::NotConnectedError),
+            Some(br) => {
+                if let Some(e) = br.connection.close_reason() {
+                    return Err(RelaySocketError::ConnectionError(e))
+                }
+                if br.token.is_cancelled() {
+                    return Err(RelaySocketError::StoppedError)
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn can_recv(&self) -> Result<(), RelaySocketError> {
+        match &self.bridge {
+            None => Err(RelaySocketError::NotConnectedError),
+            Some(_) => Ok(())
+        }
+    }
+
+    pub async fn connect_params(&mut self, addr: EndpointId, buffer: usize,
+        settings: Arc<BridgeSettings>, analyzer: Arc<WebSocketPacketAnalyzer>)
+        -> Result<(), RelaySocketError> {
+        if self.is_active() { return Err(RelaySocketError::AlreadyConnectedError) }
+        let con = self.endpoint.connect(addr, ALPN).await?;
+        let (b_ws, ws) = WebsocketMPSC::channel(buffer);
+        let br = ConnectionBridge::new(con,
+            crate::WebSocketWrapper::MPSC(b_ws), analyzer, false, settings, &CancellationToken::new());
+        
+        self.bridge = Some(Arc::new(br));
+        self.socket = Some(ws);
+
+        Ok(())
+    }
+
+    pub async fn connect(&mut self, addr: EndpointId) -> Result<(), RelaySocketError> {
+        let r_db = Arc::new(WebSocketPacketsDatabase::new_relay_default());
+        let c_db = Arc::new(WebSocketPacketsDatabase::new_client_default());
+        let analyzer = WebSocketPacketAnalyzer::new(r_db, c_db);
+
+        let settings = BridgeSettings::new_default();
+
+        self.connect_params(addr, 1024, Arc::new(settings), Arc::new(analyzer)).await
+    }
+
+    pub async fn new_connected(addr: EndpointId) -> Result<Self, RelaySocketError> {
+        let mut s = Self::new().await?;
+        s.connect(addr).await?;
+        Ok(s)
+    }
+
+    pub async fn send(&mut self, msg: tokio_websockets::Message) -> Result<(), RelaySocketError> {
+        self.can_send()?;
+        match &self.socket {
+            None => Err(RelaySocketError::NotConnectedError),
+            Some(s) => {
+                s.sender.send(msg).await?;
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn recv(&mut self) -> Result<Option<tokio_websockets::Message>, RelaySocketError> {
+        self.can_recv()?;
+        let close = !self.is_active();
+        match &mut self.socket {
+            None => Err(RelaySocketError::NotConnectedError),
+            Some(s) => {
+                if close {
+                    s.receiver.close();
+                }
+                let msg = s.receiver.recv().await;
+                if let None = &msg {
+                    let _ = self.close();
+                }
+                Ok(msg)
+            }
+        }
+    }
+
+    pub fn close(&mut self) -> Result<(), RelaySocketError> {
+        match &self.bridge {
+            None => { return Err(RelaySocketError::NotConnectedError) },
+            Some(br) => {
+                br.shutdown();
+                self.bridge = None;
+                self.socket = None;
+            }
+        }
+        Ok(())
+    }
 }
